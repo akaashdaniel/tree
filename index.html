@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ASCII Christmas Tree</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="claude:search" content="A rotating 3D Christmas tree drawn entirely from coloured ASCII characters on a night sky. The tree grows from the ground, then lights, ornaments, a glowing star and gifts appear while snow falls. Drag to spin it, tap to replay. Made for phones.">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#04060f">
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #04060f; overflow: hidden; overscroll-behavior: none;
+               -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; touch-action: none; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #hint { position: fixed; left: 0; right: 0; bottom: calc(18px + env(safe-area-inset-bottom, 0px)); text-align: center;
+          font: 11px/1.4 ui-monospace, Menlo, monospace; letter-spacing: .08em; color: rgba(190,205,230,.55);
+          transition: opacity 1.5s; pointer-events: none; }
+  #load { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; font: 12px ui-monospace, Menlo, monospace; letter-spacing: .12em; color: rgba(190,205,230,.6); background: #04060f; transition: opacity .6s; pointer-events: none; }
+  #err { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; padding: 24px; text-align: center;
+         font: 14px/1.5 ui-monospace, Menlo, monospace; color: #cfd8ee; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">drag to spin &middot; tap to replay</div>
+<div id="load">growing the tree&hellip;</div>
+<div id="err">This page needs WebGL, which this browser does not offer.</div>
+<script>
+"use strict";
+/* =====================================================================================
+   ASCII CHRISTMAS TREE  -  a lit 3D particle scene drawn with coloured text characters
+   (WebGL 1, no libraries).  Tree geometry follows the whorl-of-drooping-branches idea;
+   everything is deterministic in time t, so the scene is never regenerated per frame.
+   ===================================================================================== */
+
+// ------------------------------- settings ---------------------------------------------
+const CFG = {
+  cellW: 3.7,            // character cell width  (CSS px)
+  cellAspect: 1.82,      // cell height / width  (monospace-like)
+  spin: 0.30,            // auto-rotation, radians per second
+  pitch: 0.30,           // camera tilt (rad)
+  density: 1.0,          // foliage density multiplier (lower = faster on old phones)
+  bloom: 0.9,            // glow strength
+  exposure: 1.0,
+  contrast: 1.08,
+  loop: 70,              // seconds before the show restarts by itself
+};
+const TAU = Math.PI * 2;
+const q = new URLSearchParams(location.search);
+if (q.has("density")) CFG.density = +q.get("density");
+if (q.has("cell")) CFG.cellW = +q.get("cell");
+if (q.has("spin")) CFG.spin = +q.get("spin");
+
+// ------------------------------- deterministic random -----------------------------------
+function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+let rnd = mulberry32(2026);
+function randn() { let u = 0; while (u === 0) u = rnd(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(TAU * rnd()); }
+const U = (a, b) => a + (b - a) * rnd();
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+function hash1(i) { i = Math.imul(i ^ 61, 2654435761) ^ (i >>> 16); i = Math.imul(i, 2246822519); i ^= i >>> 13; return ((i >>> 0) % 100000) / 100000; }
+
+// ------------------------------- scene constants ----------------------------------------
+const K = { GROUND: 0, NEEDLE: 1, LIGHT: 2, BALL: 3, GARLAND: 4, GIFT: 5, TRUNK: 7, BLOOM: 8, SNOWCAP: 9, RIBBON: 10 };
+const T_SEED = 1.3;                         // tree starts to grow
+const T_BALL = 6.6, T_LIGHT = 7.6, T_STAR = 8.2, T_GIFT = 9.4;
+let Y0 = 0.42, Y1 = 3.0, STAR_Y = 3.06, RG = 2.1;     // set in buildScene()
+const LOOKY = 1.35;
+
+// ------------------------------- point storage ------------------------------------------
+class Cloud {
+  constructor() { this.a = { x: [], y: [], z: [], nx: [], ny: [], nz: [], r: [], g: [], b: [], kind: [], tap: [], tend: [], amb: [], ao: [], spec: [], ph: [] }; this.n = 0; }
+  add(x, y, z, nx, ny, nz, r, g, b, kind, tap, amb, ao, spec, tend) {
+    const a = this.a; a.x.push(x); a.y.push(y); a.z.push(z); a.nx.push(nx); a.ny.push(ny); a.nz.push(nz);
+    a.r.push(r); a.g.push(g); a.b.push(b); a.kind.push(kind); a.tap.push(tap); a.tend.push(tend === undefined ? 1e9 : tend);
+    a.amb.push(amb); a.ao.push(ao); a.spec.push(spec || 0); a.ph.push(rnd()); this.n++;
+  }
+  freeze() {
+    const a = this.a, n = this.n, F = (arr) => Float32Array.from(arr);
+    this.x = F(a.x); this.y = F(a.y); this.z = F(a.z); this.nx = F(a.nx); this.ny = F(a.ny); this.nz = F(a.nz);
+    this.r = F(a.r); this.g = F(a.g); this.b = F(a.b); this.kind = Uint8Array.from(a.kind);
+    this.tap = F(a.tap); this.tend = F(a.tend); this.amb = F(a.amb); this.ao = F(a.ao); this.spec = F(a.spec); this.ph = F(a.ph);
+    this.bias = new Float32Array(n); this.warm = new Float32Array(n); this.sway = new Float32Array(n); this.swph = new Float32Array(n); this.swsp = new Float32Array(n);
+    this.lightId = new Int16Array(n).fill(-1); this.flick = new Float32Array(n);
+    this.a = null;
+  }
+}
+function nrmz(x, y, z) { const l = Math.hypot(x, y, z) || 1; return [x / l, y / l, z / l]; }
+
+let P = null, LIGHTS = null, BALLS = null;
+
+function envelope(y) { const f = clamp((y - Y0) / (Y1 - Y0), 0, 1); return (0.03 + 0.84 * Math.pow(1 - f, 1.08)) * 1.18; }
+
+function buildScene(tall) {
+  rnd = mulberry32(2026);
+  Y0 = 0.42; Y1 = tall ? 3.45 : 2.55; STAR_Y = Y1 + 0.06; RG = 2.1;
+  const C = new Cloud();
+
+  // ---- ground: faint striped disc + soft ring ----
+  for (let i = 0; i < 9000; i++) { const r = RG * Math.sqrt(rnd()), a = rnd() * TAU;
+    C.add(r * Math.cos(a), 0, r * Math.sin(a), 0, 1, 0, 185, 195, 225, K.GROUND, 0.9 * r / RG, 1, 1, 0); }
+  for (let i = 0; i < 1600; i++) { const a = i / 1600 * TAU;
+    C.add(1.55 * Math.cos(a), 0, 1.55 * Math.sin(a), 0, 1, 0, 255, 232, 170, K.GROUND, 0.9 * 1.55 / RG, 1, 1, 0); }
+
+  // ---- opening bloom: bright dome + seed pillar ----
+  for (let i = 0; i < 12000; i++) { const a = rnd() * TAU, b = Math.acos(rnd()), rd = 0.70 * RG;
+    C.add(rd * Math.sin(b) * Math.cos(a), 0.95 * Math.cos(b), rd * Math.sin(b) * Math.sin(a), 0, 1, 0, 235, 240, 255, K.BLOOM, 0.05 + 0.15 * Math.sin(b), 1, 1, 0, 1.0); }
+  for (let i = 0; i < 900; i++) { const y = rnd() * 0.9, a = rnd() * TAU;
+    C.add(0.07 * Math.cos(a), y, 0.07 * Math.sin(a), 0, 1, 0, 255, 255, 255, K.BLOOM, 0.55 + 0.45 * y, 1, 1, 0, T_SEED + 0.35); }
+
+  // ---- trunk: bark with vertical grain ----
+  for (let hi = 0; hi < 60; hi++) for (let ai = 0; ai < 36; ai++) {
+    const h = -0.05 + 0.7 * hi / 59, a = TAU * ai / 36 + randn() * 0.02, bark = 0.72 + 0.28 * Math.sin(h * 90 + a * 3) * Math.sin(a * 5 + 1.3);
+    C.add(0.085 * Math.cos(a), h, 0.085 * Math.sin(a), Math.cos(a), 0, Math.sin(a), 112 * bark, 68 * bark, 38 * bark, K.TRUNK, T_SEED, 0.35, 1, 0.05); }
+
+  // ---- foliage: whorls of drooping branches, each with side twigs and a drooping tip ----
+  const tiers = Math.round(26 * (Y1 - Y0) / 2.13), BR = [];
+  const dens = CFG.density;
+  for (let i = 0; i < tiers; i++) {
+    const y = Y0 + 0.02 + (Y1 - Y0 - 0.06) * i / (tiers - 1), fy = (y - Y0) / (Y1 - Y0), R = envelope(y);
+    const nbr = Math.round(7 + 11 * (1 - fy)), off0 = rnd() * TAU;
+    for (let b = 0; b < nbr; b++) {
+      const ang = off0 + TAU * b / nbr + i * 0.618 * TAU + randn() * 0.14;
+      const L = R * U(0.78, 1.08), droop = U(0.17, 0.28), lift = U(0.04, 0.10), tilt = randn() * 0.03;
+      const hue = randn() * 0.08, dx = Math.cos(ang), dz = Math.sin(ang), sx = -dz, sz = dx;
+      BR.push([dx, dz, L, y, droop, lift]);
+      const baseR = 22 + 20 * hue, baseG = 92 + 40 * hue, baseB = 50 + 14 * hue;
+      const emit = (sp, spread, yoff, ndev, tint) => {
+        const s = sp * L, yy = y + lift * s - droop * s * s + yoff + tilt * s;
+        const px = dx * s + sx * spread, pz = dz * s + sz * spread;
+        const [nx, ny, nz] = nrmz(dx * 0.75 + randn() * ndev, 0.55 - 0.9 * droop * sp + randn() * ndev, dz * 0.75 + randn() * ndev);
+        const ao = (0.34 + 0.66 * Math.pow(sp, 1.25)) * U(0.85, 1.12);
+        const t0 = T_SEED + 5.0 * fy + 0.45 * sp;
+        if (sp > 0.5 && rnd() < 0.020 * sp) C.add(px, yy + 0.012, pz, 0, 1, 0, 238, 244, 255, K.SNOWCAP, t0, 0.65, 1, 0.3);
+        else C.add(px, yy, pz, nx, ny, nz, baseR * tint, baseG * tint, baseB * tint, K.NEEDLE, t0, 0.10, ao, 0.18);
+      };
+      // main branch fan: rises a little, then droops; wide and dense at the tip
+      const n = Math.round((95 + 470 * L) * dens);
+      for (let k = 0; k < n; k++) { const sp = Math.pow(rnd(), 0.65);
+        emit(sp, (0.035 + 0.115 * sp) * randn(), 0.03 * randn(), 0.25, 0.8 + 0.5 * sp); }
+      // side twigs: irregular secondary branches, a little longer toward the middle
+      const nt = 3 + Math.floor(rnd() * 3);
+      for (let t = 0; t < nt; t++) {
+        const s0 = U(0.3, 0.78), side = (rnd() < 0.5 ? -1 : 1) * U(0.35, 0.8), lt = L * U(0.18, 0.38);
+        const m = Math.round(20 * dens);
+        for (let k = 0; k < m; k++) { const u2 = Math.pow(rnd(), 0.7), s = s0 * L + u2 * lt * Math.cos(side), lat = u2 * lt * Math.sin(side) + randn() * 0.02;
+          const sp = clamp(s / L, 0, 1.15), yy = y + lift * s - droop * s * s - 0.05 * u2 * u2 + 0.02 * randn();
+          const [nx, ny, nz] = nrmz(dx * 0.7 + sx * Math.sign(side) * 0.3 + randn() * 0.25, 0.5 + randn() * 0.25, dz * 0.7 + sz * Math.sign(side) * 0.3 + randn() * 0.25);
+          C.add(dx * s + sx * lat, yy, dz * s + sz * lat, nx, ny, nz, baseR * (0.9 + 0.4 * u2), baseG * (0.9 + 0.4 * u2), baseB * (0.9 + 0.4 * u2),
+                K.NEEDLE, T_SEED + 5.0 * fy + 0.45 * sp, 0.10, (0.45 + 0.55 * u2) * U(0.85, 1.1), 0.18); } }
+    }
+  }
+
+  // ---- canopy occlusion (natural shadows between branches): march upward through a voxel grid ----
+  {
+    const V = 0.11, gx = 40, gy = Math.ceil((Y1 + 0.6) / V), gz = 40, grid = new Uint16Array(gx * gy * gz);
+    const idx = (x, y, z) => ((Math.floor(x / V) + gx / 2) | 0) + gx * (((Math.floor(y / V)) | 0) + gy * ((Math.floor(z / V) + gz / 2) | 0));
+    const inb = (x, y, z) => { const ix = Math.floor(x / V) + gx / 2, iy = Math.floor(y / V), iz = Math.floor(z / V) + gz / 2; return ix >= 0 && ix < gx && iy >= 0 && iy < gy && iz >= 0 && iz < gz; };
+    const A = C.a;
+    for (let i = 0; i < C.n; i++) if (A.kind[i] === K.NEEDLE && inb(A.x[i], A.y[i], A.z[i])) grid[idx(A.x[i], A.y[i], A.z[i])]++;
+    for (let i = 0; i < C.n; i++) {
+      if (A.kind[i] !== K.NEEDLE) continue;
+      let occ = 0;
+      for (let s = 1; s <= 6; s++) { const yy = A.y[i] + s * V * 1.2, xx = A.x[i] * (1 + 0.02 * s), zz = A.z[i] * (1 + 0.02 * s);
+        if (inb(xx, yy, zz) && grid[idx(xx, yy, zz)] > 5) occ += 1; }
+      A.ao[i] *= 1 - 0.50 * (occ / 6);                  // shadowed by branches above
+      A.amb[i] *= 1;
+    }
+    C._grid = { grid, V, gx, gy, gz, idx, inb };
+  }
+
+  // ---- garland: drooping gold tinsel spiral in swags (3 strands) ----
+  for (let k = 0; k < 3; k++) for (let i = 0; i < 1400; i++) {
+    const u = i / 1399, yg = Y0 + 0.2 + (Y1 - Y0 - 0.55) * u, ag = TAU * (3.8 * (tall ? 1.25 : 1)) * u + 0.9, swag = -0.065 * Math.abs(Math.sin(ag * 2.5));
+    const rg = envelope(yg) * 1.0 + 0.03, a2 = ag + randn() * 0.01;
+    const [nx, ny, nz] = nrmz(Math.cos(ag), 0.35, Math.sin(ag));
+    C.add(rg * Math.cos(a2) + randn() * 0.008, yg + swag + randn() * 0.008, rg * Math.sin(a2) + randn() * 0.008, nx, ny, nz, 240, 190, 70, K.GARLAND, T_SEED + 5.0 * (yg - Y0) / (Y1 - Y0) + 0.3, 0.45, 1, 0.9);
+  }
+
+  // ---- ornaments (spheres) hanging from branch tips ----
+  const pal = [[225, 28, 40], [225, 28, 40], [242, 188, 56], [242, 188, 56], [205, 210, 225], [45, 100, 230], [225, 28, 40], [242, 188, 56]];
+  const nb = tall ? 44 : 36; BALLS = [];
+  for (let b = 0; b < nb; b++) {
+    const br = BR[Math.floor(rnd() * BR.length)], sp = U(0.78, 0.96), s = sp * br[2];
+    const cx = br[0] * s, cz = br[1] * s, cy = br[3] + br[5] * s - br[4] * s * s - 0.11;
+    const rad = U(0.062, 0.098) * (1 - 0.3 * (cy - Y0) / (Y1 - Y0)), col = pal[Math.floor(rnd() * pal.length)];
+    const t0 = T_BALL + rnd() * 2.8, amp = U(0.010, 0.026), ph = rnd() * TAU, spd = U(1.1, 2.1), first = C.n;
+    for (let k = 0; k < 150; k++) { const [nx, ny, nz] = nrmz(randn(), randn(), randn());
+      C.add(cx + nx * rad, cy + ny * rad, cz + nz * rad, nx, ny, nz, col[0], col[1], col[2], K.BALL, t0, 0.22, 1, 1.0); }
+    BALLS.push({ first, count: 150, amp, ph, spd, t0, cx, cy, cz, col, rad });
+  }
+
+  // ---- small warm lights: soft glow, each flickers on its own ----
+  const nl = tall ? 300 : 240; LIGHTS = [];
+  const lcol = [[255, 214, 90], [255, 228, 128], [255, 196, 64], [255, 168, 70], [255, 214, 90], [255, 240, 190]];
+  for (let l = 0; l < nl; l++) {
+    const br = BR[Math.floor(rnd() * BR.length)], sp = U(0.35, 1.0), s = sp * br[2];
+    const cx = br[0] * s, cz = br[1] * s, cy = br[3] + br[5] * s - br[4] * s * s + 0.025, col = lcol[Math.floor(rnd() * lcol.length)];
+    LIGHTS.push({ x: cx, y: cy, z: cz, col, t0: T_LIGHT + rnd() * 2.3, ph: rnd() * TAU, f1: U(1.5, 3.4), f2: U(5, 9), base: U(0.45, 1.0) });
+    for (let k = 0; k < 5; k++) C.add(cx + randn() * 0.012, cy + randn() * 0.012, cz + randn() * 0.012, 0, 1, 0, col[0], col[1], col[2], K.LIGHT, LIGHTS[l].t0, 1, 1, 0);
+  }
+
+  // ---- gifts around the base: boxes with ribbons and bows ----
+  const FN = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+  function gift(cx, cz, sx, sy, sz, ang, body, rib, tap) {
+    const ca = Math.cos(ang), sa = Math.sin(ang), rot = (x, z) => [x * ca + z * sa, -x * sa + z * ca];
+    for (let k = 0; k < 700; k++) {
+      const f = Math.floor(rnd() * 6), p = [U(-1, 1), U(-1, 1), U(-1, 1)]; p[f >> 1] = (f & 1) ? -1 : 1;
+      const isRib = Math.abs(p[0]) < 0.15 || Math.abs(p[2]) < 0.15 || (f === 2 && (Math.abs(p[0]) < 0.17 || Math.abs(p[2]) < 0.17));
+      const [wx, wz] = rot(p[0] * sx, p[2] * sz), [nx, nz] = rot(FN[f][0], FN[f][2]), c = isRib ? rib : body;
+      C.add(cx + wx, (p[1] + 1) * sy, cz + wz, nx, FN[f][1], nz, c[0], c[1], c[2], isRib ? K.RIBBON : K.GIFT, tap, 0.5, f === 3 ? 0.4 : 1, isRib ? 0.7 : 0.35);
+    }
+    for (let k = 0; k < 240; k++) { const a = rnd() * TAU, r = Math.pow(rnd(), 0.6) * 0.10 * (sx / 0.2 + 0.3), loop = Math.sin(a * 2) * 0.5 + 0.5;
+      const bx = Math.cos(a) * r, bz = Math.sin(a) * r * 0.55, [wx, wz] = rot(bx, bz), by = 2 * sy + 0.015 + 0.06 * loop;
+      const [nx, ny, nz] = nrmz(bx, 0.6, bz); C.add(cx + wx, by, cz + wz, nx, ny, nz, rib[0], rib[1], rib[2], K.RIBBON, tap + 0.15, 0.45, 1, 0.8); }
+  }
+  const gs = [[-0.98, 0.36, 0.12, 0.12, 0.12, 0.5, [236, 186, 52], [250, 226, 126]], [0.34, 0.92, 0.16, 0.14, 0.15, -0.3, [208, 30, 42], [242, 238, 228]],
+              [-0.30, 0.95, 0.17, 0.06, 0.11, 0.1, [226, 228, 236], [212, 58, 62]], [0.98, 0.44, 0.12, 0.11, 0.12, 0.7, [58, 98, 228], [226, 232, 242]],
+              [-0.58, -0.92, 0.12, 0.10, 0.12, 0.2, [150, 66, 200], [250, 206, 72]], [0.66, -0.92, 0.11, 0.14, 0.11, -0.6, [214, 216, 226], [66, 118, 232]]];
+  gs.forEach((g, i) => gift(g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], T_GIFT + i * 0.35));
+
+  C.freeze();
+
+  // bias so decorations sit in front of needles, balls swing, lights get an id
+  for (let i = 0; i < C.n; i++) { const k = C.kind[i]; C.bias[i] = k === K.LIGHT ? 0.16 : k === K.BALL ? 0.12 : k === K.GARLAND ? 0.05 : k === K.SNOWCAP ? 0.04 : 0; }
+  BALLS.forEach(b => { for (let i = b.first; i < b.first + b.count; i++) { C.sway[i] = b.amp; C.swph[i] = b.ph; C.swsp[i] = b.spd; } });
+  LIGHTS.forEach((l, li) => { }); // lights flicker per point below
+  { let li = 0, cnt = 0; for (let i = 0; i < C.n; i++) if (C.kind[i] === K.LIGHT) { C.lightId[i] = li; if (++cnt === 5) { cnt = 0; li++; } } }
+
+  // warm light cast onto nearby needles (static): splat the lights into a grid
+  {
+    const V = 0.09, gx = 56, gy = Math.ceil((Y1 + 0.5) / V), gz = 56, w = new Float32Array(gx * gy * gz), r = 3;
+    LIGHTS.forEach(l => { const cx = Math.floor(l.x / V) + gx / 2, cy = Math.floor(l.y / V), cz = Math.floor(l.z / V) + gz / 2;
+      for (let a = -r; a <= r; a++) for (let b = -r; b <= r; b++) for (let c = -r; c <= r; c++) { const x = cx + a, y = cy + b, z = cz + c;
+        if (x < 0 || x >= gx || y < 0 || y >= gy || z < 0 || z >= gz) continue; const d = Math.hypot(a, b, c) / r; if (d > 1) continue;
+        w[x + gx * (y + gy * z)] += (1 - d) * (1 - d) * l.base; } });
+    for (let i = 0; i < C.n; i++) { const k = C.kind[i]; if (k !== K.NEEDLE && k !== K.GARLAND && k !== K.BALL) continue;
+      const x = Math.floor(C.x[i] / V) + gx / 2, y = Math.floor(C.y[i] / V), z = Math.floor(C.z[i] / V) + gz / 2;
+      if (x < 0 || x >= gx || y < 0 || y >= gy || z < 0 || z >= gz) continue; C.warm[i] = Math.min(1, w[x + gx * (y + gy * z)] * 0.55); }
+  }
+  sortSectors(C);
+  P = C;
+}
+
+// Points are re-ordered into angular sectors so each frame can skip the hemisphere facing away from the camera.
+const NS = 24; let SECT = null;
+function sortSectors(C) {
+  const n = C.n, key = new Int16Array(n), cnt = new Int32Array(NS + 2);
+  for (let i = 0; i < n; i++) {
+    const k = C.kind[i], r = Math.hypot(C.x[i], C.z[i]);
+    let s = -1;
+    if (!(k === K.GROUND || k === K.BLOOM || k === K.TRUNK || r < 0.14)) s = Math.min(NS - 1, Math.floor((Math.atan2(C.x[i], C.z[i]) + Math.PI) / TAU * NS));
+    key[i] = s; cnt[s + 1]++;
+  }
+  const start = new Int32Array(NS + 2); for (let s = 0; s <= NS; s++) start[s + 1] = start[s] + cnt[s];
+  const fill = start.slice(), perm = new Int32Array(n);
+  for (let i = 0; i < n; i++) perm[fill[key[i] + 1]++] = i;
+  const names = ["x", "y", "z", "nx", "ny", "nz", "r", "g", "b", "kind", "tap", "tend", "amb", "ao", "spec", "ph", "bias", "warm", "sway", "swph", "swsp", "lightId", "flick"];
+  for (const nm of names) { const a = C[nm], b = new a.constructor(n); for (let i = 0; i < n; i++) b[i] = a[perm[i]]; C[nm] = b; }
+  SECT = start;      // SECT[0]..SECT[1] = always drawn, then sector s occupies SECT[s+1]..SECT[s+2]
+}
+
+// ------------------------------- layout / camera ----------------------------------------
+const view = { W: 0, H: 0, dpr: 1, cols: 0, rows: 0, cw: 0, ch: 0, S: 1, CX: 0, CY: 0, tall: true };
+const CAMD = 7.0;
+let cp = 0, sp = 0;
+function layout(W, H, dpr) {
+  view.W = W; view.H = H; view.dpr = dpr;
+  const cwDev = Math.max(5, Math.round(CFG.cellW * dpr)), chDev = Math.round(cwDev * CFG.cellAspect);
+  view.cwDev = cwDev; view.chDev = chDev; view.cw = cwDev / dpr; view.ch = chDev / dpr;
+  view.cols = Math.floor(W / view.cw); view.rows = Math.floor(H / view.ch);
+  view.offX = (W - view.cols * view.cw) / 2; view.offY = (H - view.rows * view.ch) / 2;
+  const tall = H / W > 1.25; view.tall = tall;
+  const treeH = (tall ? 3.55 : 2.65), baseR = 1.25;
+  const sW = 0.94 * W / (2 * baseR * 1.12), sH = (tall ? 0.80 : 0.72) * H / (treeH + 0.9);
+  view.S = Math.min(sW, sH);
+  cp = Math.cos(CFG.pitch); sp = Math.sin(CFG.pitch);
+  view.CX = W / 2; view.CY = H * (tall ? 0.575 : 0.56);
+}
+
+// ------------------------------- CPU frame: project, z-buffer, shade ----------------------
+let cellDepth = null, cellId = null;                 // per-cell winner
+let inst = null, instN = 0, glow = null, glowN = 0;   // instance data for GL
+const RAMP = (s) => Array.from(s).map(c => c.charCodeAt(0));
+const R_FOL = RAMP("`.:-=+*%#%"), R_FOL2 = RAMP(".:;-=+x%#X"), R_FOL3 = RAMP("`.,:+*%X#%");
+const R_GIFT = RAMP("-=+*xX%#@@"), R_BALL = RAMP(".:oO0Oo0@@"), R_LIGHT = RAMP(".:+*oO0@@@");
+const R_GAR = RAMP("-~=-=~*=+*"), R_GROUND = RAMP("``.:-.:-=-"), R_SNOW = RAMP("..,*");
+const R_BARK = RAMP("::;|!|I|I#"), R_BLOOM = RAMP("..:-=-==#@");
+const FRAMPS = [R_FOL, R_FOL2, R_FOL3];
+
+const LK = (() => { let x = -0.50, y = 0.62, z = 0.60; const l = Math.hypot(x, y, z); return [x / l, y / l, z / l]; })();   // key light (view space, upper-left-front)
+const HLEN = Math.hypot(LK[0], LK[1], LK[2] + 1);
+const RIMD = (() => { let x = 0.7, y = 0.25, z = -0.65; const l = Math.hypot(x, y, z); return [x / l, y / l, z / l]; })();
+
+function frameCPU(t, rotation) {
+  const { cols, rows, cw, ch, S, CX, CY } = view, nCells = cols * rows;
+  if (!cellDepth || cellDepth.length !== nCells) { cellDepth = new Float32Array(nCells); cellId = new Int32Array(nCells); }
+  cellDepth.fill(-1e9); cellId.fill(-1);
+  const ca = Math.cos(rotation), sa = Math.sin(rotation), n = P.n;
+  const PXa = P.x, PYa = P.y, PZa = P.z, TAP = P.tap, TEND = P.tend, BIAS = P.bias, SW = P.sway, SPH = P.swph, SSP = P.swsp;
+  const ox = view.offX, oy = view.offY;
+  for (let sct = -1; sct < NS; sct++) {
+    if (sct >= 0) { const th = ((sct + 0.5) / NS) * TAU - Math.PI; if (Math.cos(th + rotation) < -0.33) continue; }
+    const iEnd = SECT[sct + 2];
+  for (let i = SECT[sct + 1]; i < iEnd; i++) {
+    if (TAP[i] > t || TEND[i] <= t) continue;
+    let x = PXa[i] * ca + PZa[i] * sa, z = PZa[i] * ca - PXa[i] * sa, yv0 = PYa[i];
+    const sw = SW[i];
+    if (sw !== 0) { const s = sw * Math.sin(t * SSP[i] + SPH[i]); x += s; z += 0.6 * s; yv0 += 0.5 * Math.abs(s); }
+    const yv = yv0 * cp - z * sp, zv = z * cp + yv0 * sp;
+    const k = CAMD / (CAMD - zv);
+    const col = ((CX + x * S * k - ox) / cw) | 0, row = ((CY - (yv - LOOKY) * S * k - oy) / ch) | 0;
+    if (col < 0 || col >= cols || row < 0 || row >= rows) continue;
+    const c = row * cols + col, d = zv + BIAS[i];
+    if (d > cellDepth[c]) { cellDepth[c] = d; cellId[c] = i; }
+  }
+  }
+  return { ca, sa };
+}
+
+let lightLevel = null;     // per-light flicker (computed per frame)
+function shadeAndPack(t, rotation, rc) {
+  const { cols, rows, cw, ch } = view, { ca, sa } = rc;
+  const maxInst = cols * rows + 4000;
+  if (!inst || inst.f.length < maxInst * 4) { inst = { f: new Float32Array(maxInst * 4), u: new Uint8Array(maxInst * 4) }; glow = { f: new Float32Array(3000 * 4), u: new Uint8Array(3000 * 4) }; }
+  const nl = LIGHTS.length; if (!lightLevel || lightLevel.length !== nl) lightLevel = new Float32Array(nl);
+  for (let l = 0; l < nl; l++) { const L = LIGHTS[l]; const a = Math.sin(t * L.f1 + L.ph) * 0.5 + 0.5, b = Math.sin(t * L.f2 + L.ph * 2.3) * 0.5 + 0.5;
+    lightLevel[l] = L.base * (0.55 + 0.30 * a + 0.15 * b) * smooth(0, 0.6, t - L.t0); }
+  let ni = 0, ng = 0;
+  const F = inst.f, B = inst.u, GF = glow.f, GB = glow.u;
+  const emitC = (col, row, ch_, r, g, b, a) => { const o = ni * 4; F[o] = col; F[o + 1] = row; F[o + 2] = ch_; B[o] = r; B[o + 1] = g; B[o + 2] = b; B[o + 3] = a; ni++; };
+  const emitG = (cx, cy, rad, r, g, b, a) => { if (ng >= 2990) return; const o = ng * 4; GF[o] = cx; GF[o + 1] = cy; GF[o + 2] = rad; GB[o] = r; GB[o + 1] = g; GB[o + 2] = b; GB[o + 3] = a; ng++; };
+
+  // --- background stars (twinkle) ---
+  for (let i = 0; i < STARS.length; i += 4) {
+    const col = STARS[i] | 0, row = STARS[i + 1] | 0, ph = STARS[i + 2], sp_ = STARS[i + 3];
+    if (col >= cols || row >= rows) continue;
+    const s = Math.sin(t * sp_ + ph), v = 0.25 + 0.75 * clamp(s * 0.5 + 0.5, 0, 1);
+    if (s < -0.15) continue;
+    const bright = Math.round(255 * clamp(v, 0, 1) * (0.55 + 0.45 * hash1(i)));
+    emitC(col, row, s > 0.82 && hash1(i + 7) > 0.6 ? 42 : 46, bright * 0.86, bright * 0.92, bright, 255);
+  }
+
+  const nxc = ca, nzs = sa;
+  const dMin = -1.6, dMax = 1.6;
+  const growAll = t > 8.2;
+  for (let c = 0; c < cols * rows; c++) {
+    const i = cellId[c]; if (i < 0) continue;
+    const col = c % cols, row = (c / cols) | 0, k = P.kind[i];
+    // normal in view space: rotate about Y then tilt
+    const nx0 = P.nx[i] * ca + P.nz[i] * sa, nz0 = P.nz[i] * ca - P.nx[i] * sa, ny0 = P.ny[i];
+    const nyv = ny0 * cp - nz0 * sp, nzv = nz0 * cp + ny0 * sp, nxv = nx0;
+    let diff = Math.max(0, nxv * LK[0] + nyv * LK[1] + nzv * LK[2]);
+    const rq = Math.max(0, nxv * RIMD[0] + nyv * RIMD[1] + nzv * RIMD[2]), rim = rq * rq * 0.35;
+    const hemi = 0.5 + 0.5 * nyv;
+    const amb = P.amb[i], ao = P.ao[i];
+    let lum = (amb * (0.55 + 0.45 * hemi) + (1 - amb) * diff) * ao;
+    // specular (Blinn-Phong); view dir = +z in view space
+    const hx = LK[0], hy = LK[1], hz = LK[2] + 1, hl = HLEN;
+    const ndh = Math.max(0, (nxv * hx + nyv * hy + nzv * hz) / hl);
+    const spec = P.spec[i] * Math.pow(ndh, k === K.BALL ? 38 : k === K.GARLAND ? 18 : k === K.RIBBON ? 22 : 14);
+    const edge = clamp(1 - (t - P.tap[i]) / (k === K.NEEDLE || k === K.GARLAND || k === K.TRUNK ? 1.5 : 0.45), 0, 1) * (k === K.GROUND || k === K.BLOOM ? 0 : 1);
+    const depthV = 0.80 + 0.20 * clamp(((cellDepth[c]) - dMin) / (dMax - dMin), 0, 1);       // atmospheric depth
+    let r = P.r[i], g = P.g[i], b = P.b[i], chr, alpha = 255;
+    const h1 = hash1(i * 7 + 3);
+    if (k === K.NEEDLE) {
+      const w = P.warm[i] * (0.8 + 0.2 * Math.sin(t * 2 + P.ph[i] * 6));
+      const l = clamp(lum, 0, 1.2), l2 = Math.pow(l, 1.25);
+      r = (4 + 52 * l2) * (r / 28) + rim * 24 + w * 150 * (0.4 + l);
+      g = (34 + 118 * l2) * (g / 100) + rim * 30 + w * 105 * (0.4 + l);
+      b = (18 + 58 * l2) * (b / 54) + rim * 40 + w * 22;
+      const ramp = FRAMPS[(i % 3)]; let idx = Math.floor(clamp(0.12 + 0.88 * l, 0, 0.999) * 10 + (h1 - 0.5) * 1.6); chr = ramp[clamp(idx, 0, 9)];
+      if (w > 0.35 && h1 > 0.6) chr = 111;       // warm 'o' glints near lights
+    } else if (k === K.SNOWCAP) { const l = clamp(0.5 + lum * 0.7, 0, 1); r = 215 * l + 40; g = 225 * l + 30; b = 250 * l + 5; chr = 42; }
+    else if (k === K.TRUNK) { const l = clamp(lum, 0.15, 1); r *= (0.5 + l); g *= (0.5 + l); b *= (0.5 + l); chr = R_BARK[clamp(Math.floor(l * 9.9), 0, 9)]; }
+    else if (k === K.GARLAND) { const l = clamp(lum + spec, 0.25, 1.4); r = r * (0.55 + 0.9 * l) + spec * 70; g = g * (0.55 + 0.9 * l) + spec * 60; b = b * (0.5 + 0.7 * l) + spec * 20; chr = R_GAR[clamp(Math.floor(clamp(l, 0, 0.999) * 10), 0, 9)]; }
+    else if (k === K.BALL) {
+      const l = clamp(lum, 0, 1), w = P.warm[i] * 0.5;
+      r = r * (0.35 + 1.0 * l) + spec * 255 + w * 40; g = g * (0.35 + 1.0 * l) + spec * 245 + w * 25; b = b * (0.35 + 1.0 * l) + spec * 235;
+      chr = R_BALL[clamp(Math.floor(clamp(0.25 + 0.7 * l + spec * 0.8, 0, 0.999) * 10), 0, 9)];
+      if (spec > 0.45) emitG(col + 0.5, row + 0.5, 1.5, 255, 245, 220, 70);
+    } else if (k === K.LIGHT) {
+      const lv = lightLevel[P.lightId[i]]; if (lv <= 0.02) continue;
+      r = P.r[i] * (0.55 + 0.6 * lv) + 40 * lv; g = P.g[i] * (0.55 + 0.6 * lv) + 25 * lv; b = P.b[i] * (0.45 + 0.5 * lv);
+      chr = R_LIGHT[clamp(Math.floor(lv * 9.99), 0, 9)];
+      emitG(col + 0.5, row + 0.5, 1.35 + 0.9 * lv, P.r[i], P.g[i] * 0.9, P.b[i] * 0.6, Math.round(14 + 40 * lv));
+    } else if (k === K.GIFT || k === K.RIBBON) {
+      const l = clamp(lum, 0, 1.1), warm = (k === K.RIBBON ? 0.0 : 0.0);
+      r = r * (0.3 + 1.05 * l) + spec * 230; g = g * (0.3 + 1.05 * l) + spec * 220; b = b * (0.3 + 1.05 * l) + spec * 210;
+      chr = R_GIFT[clamp(Math.floor(clamp(0.2 + 0.75 * l + spec * 0.5, 0, 0.999) * 10), 0, 9)];
+    } else if (k === K.GROUND) {
+      const rg = Math.sqrt(P.x[i] * P.x[i] + P.z[i] * P.z[i]), stripe = (row % 2) * 0.35 + 0.65;
+      const warmGlow = Math.exp(-rg * rg * 1.3) * 0.55, ring = Math.abs(rg - 1.55) < 0.035 ? 0.3 : 0;
+      const l = clamp((0.16 + 0.70 * Math.pow(clamp(1 - rg / RG, 0, 1), 1.1) + ring + warmGlow * 0.6) * stripe * (0.7 + 0.3 * smooth(RG, 0.3, rg)), 0, 1);
+      r = r * (0.15 + 1.05 * l) + warmGlow * 90; g = g * (0.15 + 1.0 * l) + warmGlow * 55; b = b * (0.2 + 1.0 * l) + warmGlow * 10;
+      chr = R_GROUND[clamp(Math.floor(l * 9.99), 0, 9)];
+    } else if (k === K.BLOOM) {
+      const stripe = (row % 2) * 0.3 + 0.7, bl = clamp(1 - (t - 0.4) / 0.55, 0, 1) * clamp(t / 0.2, 0, 1) * stripe;
+      const l = clamp(0.15 + 0.85 * bl, 0, 1); r *= l; g *= l; b *= l; chr = R_BLOOM[clamp(Math.floor(l * 9.9), 0, 9)];
+      if (bl > 0.5) emitG(col + 0.5, row + 0.5, 3.0, 220, 230, 255, Math.round(14 * bl));
+    } else { chr = 46; }
+    // growth-front white cap
+    if (edge > 0 && k !== K.LIGHT) { r = r * (1 - 0.8 * edge) + 255 * 0.8 * edge; g = g * (1 - 0.8 * edge) + 255 * 0.8 * edge; b = b * (1 - 0.8 * edge) + 255 * 0.8 * edge; }
+    if (k === K.NEEDLE || k === K.TRUNK || k === K.GIFT || k === K.RIBBON) { r *= depthV; g *= depthV; b *= depthV; }
+    emitC(col, row, chr, clamp(r, 0, 255), clamp(g, 0, 255), clamp(b, 0, 255), alpha);
+  }
+
+  // --- snow: three depth layers, drawn over everything (near layer is bigger and brighter) ---
+  for (let i = 0; i < SNOW.length; i += 5) {
+    const layer = SNOW[i + 4], speed = [1.2, 2.4, 4.4][layer], sway = [0.6, 1.1, 1.8][layer], bright = [105, 170, 240][layer], glyph = [46, 46, 42][layer];
+    const row = ((SNOW[i + 1] + t * speed) % rows + rows) % rows, colf = ((SNOW[i] + Math.sin(t * 0.7 + SNOW[i + 2] * 6) * sway) % cols + cols) % cols;
+    emitC(colf | 0, row | 0, layer === 2 && SNOW[i + 3] > 0.5 ? 42 : glyph, bright * 0.9, bright * 0.95, bright, 255);
+  }
+
+  // --- the star ---
+  if (t > T_STAR) starPass(t, rotation, emitC, emitG);
+  instN = ni; glowN = ng;
+}
+
+function starPass(t, rotation, emitC, emitG) {
+  const { cols, rows, cw, ch, S, CX, CY } = view;
+  const age = t - T_STAR, kk = Math.min(1, age / 1.2);
+  const pop = age < 1.5 ? kk * (1 + 0.35 * Math.exp(-age * 3) * Math.sin(age * 9)) : 1;
+  const pulse = 0.55 + 0.25 * Math.sin(t * 6.3) + 0.12 * Math.sin(t * 15.1 + 1) + 0.08 * Math.sin(t * 27);
+  const flare = Math.pow(Math.max(0, Math.sin(t * 2.3) * Math.sin(t * 3.7)), 2);
+  const zv = STAR_Y * sp, k = CAMD / (CAMD - zv);
+  const sx = CX, sy = CY - (STAR_Y * cp - LOOKY) * S * k;
+  const scx = (sx - view.offX) / cw, scy = (sy - view.offY) / ch;
+  const wf = 0.74 + 0.26 * Math.abs(Math.cos(rotation));
+  const A = (4.6 + 1.0 * pulse + 1.4 * flare) * pop * wf * (cw * 1.15) / cw * (S / 152), Bv = (3.3 + 0.8 * pulse + 1.0 * flare) * pop * (S / 152);
+  const a = A * 1.0, b = Bv * 1.0;                         // half extents in cells (x then y)
+  for (let dy = -Math.ceil(b * 3) - 2; dy <= Math.ceil(b * 3) + 2; dy++) for (let dx = -Math.ceil(a * 3) - 2; dx <= Math.ceil(a * 3) + 2; dx++) {
+    const qd = Math.pow(Math.abs(dx) / Math.max(a, 1e-3), 0.8) + Math.pow(Math.abs(dy) / Math.max(b, 1e-3), 0.8);
+    const cx = Math.round(scx) + dx, cy = Math.round(scy) + dy; if (cx < 0 || cx >= cols || cy < 0 || cy >= rows) continue;
+    if (qd <= 1) {
+      const f = 0.88 + 0.12 * Math.sin(t * 13 + dx * 1.7 + dy * 2.3), chr = qd < 0.3 ? 64 : qd < 0.6 ? 35 : qd < 0.85 ? 37 : 42;
+      emitC(cx, cy, chr, 255, (255 - 70 * qd) * f, (235 - 175 * qd) * f + 60 * flare, 255);
+    } else {
+      const gv = Math.pow(1 / (1 + (qd - 1) * 2.2), 2) * kk * (0.45 + 0.4 * pulse + 0.7 * flare);
+      if (gv > 0.14) emitC(cx, cy, gv > 0.5 ? 42 : gv > 0.32 ? 43 : 46, 255, 205 + 40 * gv, 90 + 120 * gv, 255);
+    }
+  }
+  const hh = Math.ceil(b) + 2, hw = Math.ceil(a) + 2;
+  const rays = [[0, -1, 124, 11, hh], [0, 1, 124, 5, hh], [1, 0, 45, 14, hw], [-1, 0, 45, 14, hw], [1, -1, 47, 6, 3], [-1, -1, 92, 6, 3], [1, 1, 92, 4, 3], [-1, 1, 47, 4, 3]];
+  for (const [dx, dy, chr, ln, st] of rays) {
+    const L = Math.floor(kk * ln * (0.4 + 0.9 * pulse + 1.0 * flare) * (S / 152));
+    for (let d = st; d < st + L; d++) { if (((d - st) % 2) && d - st > 3) continue; const bb = 1 - (d - st) / (L + 1);
+      const cx = Math.round(scx) + dx * d, cy = Math.round(scy) + dy * d; if (cx < 0 || cx >= cols || cy < 0 || cy >= rows) continue;
+      emitC(cx, cy, chr, 255, 215 + 40 * bb, 100 + 140 * bb, 255); }
+  }
+  for (let g = 0; g < 3 + 6 * flare; g++) { const an = hash1(Math.floor(t * 9) * 31 + g) * TAU, rad = 3 + hash1(Math.floor(t * 9) * 17 + g * 5) * (7 + 8 * flare);
+    const cx = Math.round(scx + Math.cos(an) * rad * 1.5), cy = Math.round(scy + Math.sin(an) * rad * 0.8); if (cx < 0 || cx >= cols || cy < 0 || cy >= rows) continue;
+    emitC(cx, cy, hash1(g + Math.floor(t * 9)) > 0.5 ? 42 : 43, 255, 245, 200, 255); }
+  emitG(scx + 0.5, scy + 0.5, (9 + 6 * flare + 2 * pulse) * pop * (S / 152), 255, 200, 90, Math.round(kk * (60 + 70 * flare)));
+  emitG(scx + 0.5, scy + 0.5, (4 + 2 * flare) * pop * (S / 152), 255, 240, 200, Math.round(kk * (90 + 80 * flare)));
+}
+
+// ------------------------------- background stars / snow seeds -----------------------------
+let STARS = new Float32Array(0), SNOW = new Float32Array(0);
+function seedSky() {
+  const r = mulberry32(777), { cols, rows } = view, ns = Math.floor(cols * rows / 70), snow = Math.floor(cols * rows / 95);
+  STARS = new Float32Array(ns * 4); SNOW = new Float32Array(snow * 5);
+  for (let i = 0; i < ns; i++) { STARS[i * 4] = Math.floor(r() * cols); STARS[i * 4 + 1] = Math.floor(Math.pow(r(), 0.85) * rows * 0.72); STARS[i * 4 + 2] = r() * TAU; STARS[i * 4 + 3] = 1 + r() * 3.2; }
+  for (let i = 0; i < snow; i++) { SNOW[i * 5] = r() * cols; SNOW[i * 5 + 1] = r() * rows; SNOW[i * 5 + 2] = r(); SNOW[i * 5 + 3] = r(); const u = r(); SNOW[i * 5 + 4] = u < 0.5 ? 0 : u < 0.85 ? 1 : 2; }
+}
+
+// ------------------------------- WebGL --------------------------------------------------
+const canvas = document.getElementById("c");
+const gl = canvas.getContext("webgl", { antialias: false, alpha: false, powerPreference: "high-performance", preserveDrawingBuffer: !!q.has("shot") });
+let glx = null;
+function initGL() {
+  const inst = gl.getExtension("ANGLE_instanced_arrays");
+  if (!gl || !inst) { document.getElementById("err").style.display = "flex"; return false; }
+  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) + "\n" + src); return s; };
+  const prog = (vs, fs) => { const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p)); return p; };
+  const P1 = prog(`
+    attribute vec2 a_corner; attribute vec4 a_inst; attribute vec4 a_col;
+    uniform vec2 u_res; uniform vec2 u_cell; uniform vec2 u_off; uniform vec2 u_atlasCells; varying vec2 v_uv; varying vec4 v_col;
+    void main(){
+      vec2 px = u_off + (a_inst.xy + a_corner) * u_cell;
+      gl_Position = vec4(px / u_res * 2.0 - 1.0, 0.0, 1.0); gl_Position.y *= -1.0;
+      float id = a_inst.z - 32.0; vec2 g = vec2(mod(id, u_atlasCells.x), floor(id / u_atlasCells.x));
+      v_uv = (g + a_corner) / u_atlasCells; v_col = a_col; }`, `
+    precision mediump float; uniform sampler2D u_atlas; varying vec2 v_uv; varying vec4 v_col;
+    void main(){ float a = texture2D(u_atlas, v_uv).a; a = pow(a, 0.80); gl_FragColor = vec4(v_col.rgb * a * 1.0, a); }`);
+  const P2 = prog(`
+    attribute vec2 a_corner; attribute vec4 a_inst; attribute vec4 a_col;
+    uniform vec2 u_res; uniform vec2 u_cell; uniform vec2 u_off; varying vec2 v_p; varying vec4 v_col;
+    void main(){ vec2 c = a_inst.xy; float r = a_inst.z; vec2 px = u_off + (c + (a_corner * 2.0 - 1.0) * r) * u_cell;
+      gl_Position = vec4(px / u_res * 2.0 - 1.0, 0.0, 1.0); gl_Position.y *= -1.0; v_p = a_corner * 2.0 - 1.0; v_col = a_col; }`, `
+    precision mediump float; varying vec2 v_p; varying vec4 v_col;
+    void main(){ float d = length(v_p); float f = clamp(1.0 - d, 0.0, 1.0); f = f * f * (3.0 - 2.0 * f); f *= f; gl_FragColor = vec4(v_col.rgb * f * v_col.a, 0.0); }`);
+  const FSQ = `attribute vec2 a_corner; varying vec2 v_uv; void main(){ v_uv = a_corner; gl_Position = vec4(a_corner * 2.0 - 1.0, 0.0, 1.0); }`;
+  const P3 = prog(FSQ, `
+    precision mediump float; uniform sampler2D u_tex; uniform vec2 u_texel; uniform vec2 u_dir; uniform float u_thr; varying vec2 v_uv;
+    void main(){ vec3 c = vec3(0.0);
+      c += texture2D(u_tex, v_uv).rgb * 0.227027;
+      c += texture2D(u_tex, v_uv + u_dir * u_texel * 1.3846).rgb * 0.316216; c += texture2D(u_tex, v_uv - u_dir * u_texel * 1.3846).rgb * 0.316216;
+      c += texture2D(u_tex, v_uv + u_dir * u_texel * 3.2308).rgb * 0.070270; c += texture2D(u_tex, v_uv - u_dir * u_texel * 3.2308).rgb * 0.070270;
+      gl_FragColor = vec4(c, 1.0); }`);
+  const P4 = prog(FSQ, `
+    precision mediump float; uniform sampler2D u_scene; uniform sampler2D u_bloom; uniform sampler2D u_bloom2; uniform float u_gain; uniform float u_exp; uniform float u_con; uniform vec2 u_res; varying vec2 v_uv;
+    void main(){ vec3 s = texture2D(u_scene, v_uv).rgb; vec3 b = texture2D(u_bloom, v_uv).rgb * 1.0 + texture2D(u_bloom2, v_uv).rgb * 1.2;
+      vec3 c = s + b * u_gain; c *= u_exp;
+      float l = dot(c, vec3(0.299, 0.587, 0.114));
+      c += vec3(-0.012, 0.004, 0.030) * (1.0 - smoothstep(0.0, 0.5, l)) + vec3(0.030, 0.012, -0.020) * smoothstep(0.35, 1.0, l);   // teal shadows, warm highlights
+      c = (c - 0.5) * u_con + 0.5; c = max(c, 0.0);
+      vec2 d = v_uv - 0.5; float vg = 1.0 - dot(d, d) * 0.85; c *= vg;
+      c = c / (1.0 + 0.10 * c);                                                                          // soft shoulder
+      gl_FragColor = vec4(c, 1.0); }`);
+  const corner = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, corner);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 0, 1]), gl.STATIC_DRAW);
+  glx = { inst, P1, P2, P3, P4, corner, instBuf: gl.createBuffer(), instBuf2: gl.createBuffer(), colBuf: gl.createBuffer(), colBuf2: gl.createBuffer(), atlas: gl.createTexture(), fbo: null };
+  return true;
+}
+function makeTarget(w, h) {
+  const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  return { tex, fb, w, h };
+}
+function buildAtlas() {
+  const cw = view.cwDev, ch = view.chDev, cols = 16, rows = 6, cv = document.createElement("canvas");
+  cv.width = cw * cols; cv.height = ch * rows; const g = cv.getContext("2d");
+  g.clearRect(0, 0, cv.width, cv.height); g.fillStyle = "#fff"; g.textAlign = "center"; g.textBaseline = "alphabetic";
+  const size = Math.floor(Math.min(cw / 0.61, ch * 0.80));
+  g.font = `700 ${size}px Menlo, "SF Mono", ui-monospace, "Courier New", monospace`;
+  const m = g.measureText("M"), asc = (m.actualBoundingBoxAscent || size * 0.72);
+  for (let c = 32; c < 127; c++) { const id = c - 32, x = (id % cols) * cw + cw / 2, y = Math.floor(id / cols) * ch + (ch + asc) / 2 - 1; g.fillText(String.fromCharCode(c), x, y); }
+  gl.bindTexture(gl.TEXTURE_2D, glx.atlas); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, cv);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  window.__atlas = cv;
+}
+let RT = null;
+function resizeGL() {
+  if (!glx) return;
+  const W = window.innerWidth, H = window.innerHeight, dpr = Math.min(window.devicePixelRatio || 1, 3, Math.sqrt(3.4e6 / (W * H)));
+  canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+  const tallBefore = view.tall; layout(W, H, dpr);
+  if (!P || tallBefore !== view.tall) buildScene(view.tall);
+  seedSky(); buildAtlas();
+  const w = canvas.width, h = canvas.height;
+  RT = { scene: makeTarget(w, h), b1: makeTarget(Math.max(2, w >> 2), Math.max(2, h >> 2)), b2: makeTarget(Math.max(2, w >> 2), Math.max(2, h >> 2)),
+         c1: makeTarget(Math.max(2, w >> 3), Math.max(2, h >> 3)), c2: makeTarget(Math.max(2, w >> 3), Math.max(2, h >> 3)) };
+  cellDepth = null;
+}
+
+function bindInst(prog, bufI, dataF, bufC, dataU, n) {
+  const e = glx.inst, a1 = gl.getAttribLocation(prog, "a_inst"), a2 = gl.getAttribLocation(prog, "a_col"), a0 = gl.getAttribLocation(prog, "a_corner");
+  gl.bindBuffer(gl.ARRAY_BUFFER, glx.corner); gl.enableVertexAttribArray(a0); gl.vertexAttribPointer(a0, 2, gl.FLOAT, false, 0, 0); e.vertexAttribDivisorANGLE(a0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufI); gl.bufferData(gl.ARRAY_BUFFER, dataF.subarray(0, n * 4), gl.DYNAMIC_DRAW); gl.enableVertexAttribArray(a1); gl.vertexAttribPointer(a1, 4, gl.FLOAT, false, 0, 0); e.vertexAttribDivisorANGLE(a1, 1);
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufC); gl.bufferData(gl.ARRAY_BUFFER, dataU.subarray(0, n * 4), gl.DYNAMIC_DRAW); gl.enableVertexAttribArray(a2); gl.vertexAttribPointer(a2, 4, gl.UNSIGNED_BYTE, true, 0, 0); e.vertexAttribDivisorANGLE(a2, 1);
+  return [a0, a1, a2];
+}
+function fsq(prog) { const a0 = gl.getAttribLocation(prog, "a_corner"); gl.bindBuffer(gl.ARRAY_BUFFER, glx.corner); gl.enableVertexAttribArray(a0); gl.vertexAttribPointer(a0, 2, gl.FLOAT, false, 0, 0); glx.inst.vertexAttribDivisorANGLE(a0, 0); gl.drawArrays(gl.TRIANGLES, 0, 6); }
+function blur(srcT, dst, dx, dy) { gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fb); gl.viewport(0, 0, dst.w, dst.h); gl.useProgram(glx.P3);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, srcT.tex); gl.uniform1i(gl.getUniformLocation(glx.P3, "u_tex"), 0);
+  gl.uniform2f(gl.getUniformLocation(glx.P3, "u_texel"), 1 / srcT.w, 1 / srcT.h); gl.uniform2f(gl.getUniformLocation(glx.P3, "u_dir"), dx, dy); gl.disable(gl.BLEND); fsq(glx.P3); }
+
+function drawGL() {
+  const e = glx.inst, W = canvas.width, H = canvas.height;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, RT.scene.fb); gl.viewport(0, 0, W, H); gl.clearColor(0.016, 0.024, 0.062, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  const dpr = view.dpr, cwd = view.cwDev, chd = view.chDev, offx = Math.round(view.offX * dpr), offy = Math.round(view.offY * dpr);
+  // 1) soft glows (additive)
+  if (glowN) { gl.useProgram(glx.P2); const at = bindInst(glx.P2, glx.instBuf2, glow.f, glx.colBuf2, glow.u, glowN);
+    gl.uniform2f(gl.getUniformLocation(glx.P2, "u_res"), W, H); gl.uniform2f(gl.getUniformLocation(glx.P2, "u_cell"), cwd, chd); gl.uniform2f(gl.getUniformLocation(glx.P2, "u_off"), offx, offy);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); e.drawArraysInstancedANGLE(gl.TRIANGLES, 0, 6, glowN); at.forEach(a => e.vertexAttribDivisorANGLE(a, 0)); }
+  // 2) characters
+  gl.useProgram(glx.P1); const at = bindInst(glx.P1, glx.instBuf, inst.f, glx.colBuf, inst.u, instN);
+  gl.uniform2f(gl.getUniformLocation(glx.P1, "u_res"), W, H); gl.uniform2f(gl.getUniformLocation(glx.P1, "u_cell"), cwd, chd); gl.uniform2f(gl.getUniformLocation(glx.P1, "u_off"), offx, offy);
+  gl.uniform2f(gl.getUniformLocation(glx.P1, "u_atlasCells"), 16, 6);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, glx.atlas); gl.uniform1i(gl.getUniformLocation(glx.P1, "u_atlas"), 0);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); e.drawArraysInstancedANGLE(gl.TRIANGLES, 0, 6, instN); at.forEach(a => e.vertexAttribDivisorANGLE(a, 0));
+  // 3) bloom: quarter-res and eighth-res blurs
+  gl.disable(gl.BLEND);
+  blur(RT.scene, RT.b1, 1, 0); blur(RT.b1, RT.b2, 0, 1); blur(RT.b2, RT.b1, 1, 0); blur(RT.b1, RT.b2, 0, 1);
+  blur(RT.b2, RT.c1, 1, 0); blur(RT.c1, RT.c2, 0, 1); blur(RT.c2, RT.c1, 1, 0); blur(RT.c1, RT.c2, 0, 1);
+  // 4) composite
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H); gl.useProgram(glx.P4);
+  const U4 = (n) => gl.getUniformLocation(glx.P4, n);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, RT.scene.tex); gl.uniform1i(U4("u_scene"), 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, RT.b2.tex); gl.uniform1i(U4("u_bloom"), 1);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, RT.c2.tex); gl.uniform1i(U4("u_bloom2"), 2);
+  gl.uniform1f(U4("u_gain"), CFG.bloom); gl.uniform1f(U4("u_exp"), CFG.exposure); gl.uniform1f(U4("u_con"), CFG.contrast); gl.uniform2f(U4("u_res"), W, H);
+  fsq(glx.P4); gl.activeTexture(gl.TEXTURE0);
+}
+
+// ------------------------------- time, input, main loop -----------------------------------
+let t0 = performance.now(), userRot = 0, vel = 0, dragging = false, lastX = 0, lastT = 0, simT = 0, lastNow = performance.now(), idleSince = 0;
+window.__fixedT = null; let emaDt = 0.016, frames = 0, quality = 0, lastQ = 0;
+function restart() { t0 = performance.now(); userRot = 0; vel = 0; }
+canvas.addEventListener("pointerdown", e => { dragging = true; lastX = e.clientX; lastT = e.timeStamp; vel = 0; canvas.setPointerCapture(e.pointerId); moved = 0; });
+let moved = 0;
+canvas.addEventListener("pointermove", e => { if (!dragging) return; const dx = e.clientX - lastX, dt = Math.max(1, e.timeStamp - lastT); userRot += dx * 0.012; vel = dx * 0.012 / dt * 1000; moved += Math.abs(dx); lastX = e.clientX; lastT = e.timeStamp; });
+canvas.addEventListener("pointerup", e => { dragging = false; if (moved < 6) restart(); });
+canvas.addEventListener("pointercancel", () => { dragging = false; });
+window.addEventListener("keydown", e => { if (e.key === "r" || e.key === "R") restart(); });
+window.addEventListener("resize", () => { try { resizeGL(); } catch (er) { console.error(er); } });
+window.addEventListener("orientationchange", () => setTimeout(() => { try { resizeGL(); } catch (er) { console.error(er); } }, 200));
+document.addEventListener("gesturestart", e => e.preventDefault());
+
+function frame(now) {
+  const dt = Math.min(0.1, (now - lastNow) / 1000); lastNow = now;
+  let t = window.__fixedT !== null ? window.__fixedT : (now - t0) / 1000;
+  if (t > CFG.loop && window.__fixedT === null) { restart(); t = 0; }
+  if (!dragging) { userRot += vel * dt; vel *= Math.pow(0.04, dt); }
+  const rotation = (window.__fixedRot !== undefined ? window.__fixedRot : t * CFG.spin) + userRot;
+  const rc = frameCPU(t, rotation); shadeAndPack(t, rotation, rc); drawGL();
+  // automatic quality: if the device cannot keep up, use slightly larger (fewer) characters
+  emaDt = emaDt * 0.95 + dt * 0.05; frames++;
+  if (frames > 150 && emaDt > 0.030 && quality < 3 && now - lastQ > 2500 && window.__fixedT === null) { quality++; lastQ = now; CFG.cellW *= 1.2; try { resizeGL(); } catch (er) { } emaDt = 0.016; }
+  if (frames === 2) document.getElementById("load").style.opacity = "0";
+  if (t > 6) document.getElementById("hint").style.opacity = "0";
+  window.__ready = true;
+  requestAnimationFrame(frame);
+}
+canvas.addEventListener("webglcontextlost", e => e.preventDefault());
+canvas.addEventListener("webglcontextrestored", () => location.reload());
+setTimeout(() => {
+  try {
+    if (!gl || !initGL()) throw new Error("no webgl");
+    resizeGL(); requestAnimationFrame(frame);
+  } catch (err) { console.error(err); window.__error = String(err); document.getElementById("load").style.display = "none"; document.getElementById("err").style.display = "flex"; }
+}, 40);
+</script>
+</body>
+</html>
